@@ -1,0 +1,292 @@
+---
+title: "Spatial_analysis_atera_dcis"
+output: html_document
+date: "2026-06-23"
+# =============================================================================
+# Atera DCIS Breast Cancer - Spatial Analysis in Seurat 5
+# Take-home for the West Lab (Stanford Pathology)
+#
+# Dr. Matusiak works in Seurat, so this is the primary pipeline. It mirrors the
+# strategy in analysis_plan.md: load -> QC -> cluster -> cell-type -> spatial
+# maps -> DCIS-vs-invasive -> niches -> myoepithelial enclosure.
+#
+# Reference vignette: https://satijalab.org/seurat/articles/spatial_vignette
+# (the imaging-based / Xenium section). Atera preview output mimics Xenium
+# Onboard Analysis v4 and is tested with Seurat v5.4.0.
+#
+# HOW TO USE: run section by section in RStudio. Stop at each plot, confirm it
+# makes biological sense, and write a one-line takeaway. The `# TODO:` markers
+# are the judgment calls Rob and Magda want to see you reason through.
+# =============================================================================
+---
+
+```{r setup, include=FALSE}
+library(Seurat)        # tested with 5.4.0 for this dataset
+library(ggplot2)
+library(dplyr)
+library(patchwork)
+DATA_DIR <- "/Volumes/Extreme Pro/WTA_Preview_FFPE_Breast_Cancer_outs"                      
+FIG_DIR  <- "figures"; dir.create(FIG_DIR, showWarnings = FALSE)
+```
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+```{r}
+dcis <- tryCatch(
+  LoadXenium(DATA_DIR, fov = "fov"),
+  error = function(e) { message("LoadXenium failed: ", e$message); NULL }
+)
+```
+
+## Including Plots
+
+You can also embed plots, for example:
+
+
+```{r}
+# You can change "repr.plot.width" below to change plot width
+# You can change "repr.plot.height" below to change plot height
+options(repr.plot.width=10, repr.plot.height=16)
+
+# max.cutoff="q95" - Color is capped at 95th percentile
+ImageFeaturePlot(dcis, fov = "fov",
+                 features = c("nCount_Xenium"),
+                 max.cutoff="q95")+
+  scale_y_reverse()
+options(repr.plot.width=5, repr.plot.height=7)
+ImageFeaturePlot(dcis, features = "ERBB2",
+                 max.cutoff ="q95", cols=c("black","white"))+
+  scale_y_reverse()
+
+options(repr.plot.width=5, repr.plot.height=7)
+ImageFeaturePlot(dcis, features = "IL7R",
+                 max.cutoff ="q95", cols=c("black","white"))+
+  scale_y_reverse()
+```
+```{r}
+# based on the histogram plot, here we choose 20 transcript counts as lower cutoff
+hist(dcis$nCount_Xenium, xlim=c(0,200), breaks = 5000)
+abline(v = 20, col="red")
+## QC
+## filtering cells based on detected transcripts per cell
+## Upper limit cutoff - 98th percentile
+## Lower limit cutoff - 20 determined by the previous plot
+
+thres <- quantile(dcis$nCount_Xenium, c(0.98))
+dcis <- subset(dcis, subset = nCount_Xenium >= 20 & nCount_Xenium <= thres[1])
+```
+```{r}
+## Normalization
+## library size based normalization, scale factor - median transcript count
+dcis <- NormalizeData(dcis, scale.factor=median(dcis$nCount_Xenium))
+## Find top 2k variable genes
+dcis <- FindVariableFeatures(dcis)
+## data scaling
+dcis <- ScaleData(dcis)
+## PCA for dimensionality reduction
+dcis <- RunPCA(dcis, verbose = FALSE)
+## 2D projection by UMAP
+dcis <- RunUMAP(dcis, dims = 1:30, verbose = FALSE)
+## clustering
+dcis <- FindNeighbors(dcis, dims = 1:30)
+dcis <- FindClusters(dcis, resolution = .5)
+```
+
+```{r}
+options(repr.plot.width=8, repr.plot.height=8)
+DimPlot(dcis, cols = "polychrome")
+```
+```{r}
+## plot clustering results spatially in slide
+options(repr.plot.width=10, repr.plot.height=14)
+ImageDimPlot(dcis, cols = "polychrome")+
+  scale_y_reverse()
+
+```
+```{r}
+all.markers <- FindAllMarkers(dcis, only.pos = TRUE,
+                              min.pct = 0.05, logfc.threshold = 1)
+# save marker gene results in csv file
+write.table(all.markers, "marker_genes_in_seurat_clusters.csv",
+            col.names=TRUE, row.names=FALSE, quote=FALSE, sep=",")
+```
+```{r}
+dcis <- CellCycleScoring(dcis,
+          s.features   = cc.genes.updated.2019$s.genes,
+          g2m.features = cc.genes.updated.2019$g2m.genes)
+table(dcis$seurat_clusters, dcis$Phase)        # cluster 7 should be mostly S/G2M
+VlnPlot(dcis, c("MKI67","TOP2A","PCNA"), group.by = "seurat_clusters", pt.size = 0)
+```
+```{r}
+# ---- 4b. Finalize annotation: 25 fine clusters -> major cell types ----------
+# Built from your DE + enrichR annotation, with the two corrections we found:
+
+fine2major <- c(
+  "0"  = "Luminal epithelial",
+  "4"  = "Luminal epithelial",
+  "2"  = "Epithelial",
+  "6"  = "Epithelial",
+  "13" = "Epithelial",
+  "22" = "Epithelial",
+  "12" = "Tumor (luminal-progenitor-like)",
+  "18" = "Tumor (luminal-progenitor-like)",
+  "8"  = "Basal/Myoepithelial",
+  "1"  = "Fibroblast/CAF",
+  "10" = "Fibroblast/CAF",
+  "14" = "Fibroblast/CAF",
+  "20" = "Fibroblast/CAF",
+  "3"  = "Endothelial",
+  "11" = "Endothelial",
+  "21" = "Lymphatic endothelial",
+  "5"  = "T cell",
+  "23" = "CD8 T",   
+  "9"  = "Macrophage",
+  "16" = "Macrophage",
+  "15" = "B/Plasma",
+  "17" = "B/Plasma",
+  "19" = "Mast/Baso",
+  "7"  = "Cycling",
+  "24" = "Adipocyte"
+)
+dcis$cell_type <- factor(unname(fine2major[as.character(dcis$seurat_clusters)]))
+Idents(dcis) <- "cell_type"
+print(table(dcis$cell_type))
+ 
+# Cross-check against the vendor Cell Groups (if loaded) - concordance = trust,
+# disagreement = a point to discuss with Magda.
+if ("vendor_celltype" %in% colnames(dcis@meta.data))
+  print(table(dcis$cell_type, dcis$vendor_celltype))
+```
+```{r}
+## plot clustering results spatially in slide
+options(repr.plot.width=10, repr.plot.height=14)
+ImageDimPlot(dcis, cols = "polychrome")+
+  scale_y_reverse()
+ggsave("figures/06_cell_annotate_spatial.png",
+       ImageDimPlot(dcis, size = 0.6, cols = "polychrome"),
+       width = 8, height = 7)
+```
+```{r}
+options(repr.plot.width=8, repr.plot.height=8)
+DimPlot(dcis, cols = "polychrome")
+
+```
+```{r}
+# ---- 7. Niche analysis (Seurat 5 BuildNicheAssay) ---------------------------
+# For each cell, summarize the cell-type composition of its k spatial neighbors,
+# then cluster cells into recurrent niches. This IS the macrophage-niche idea
+# (Matusiak 2024) built into Seurat.
+dcis <- BuildNicheAssay(dcis, fov = "fov", group.by = "cell_type",
+                        niches.k = 8, neighbors.k = 20)   
+# niche map over tissue
+ggsave("figures/07_niches_spatial.png",
+       ImageDimPlot(dcis, group.by = "niches", size = 0.6, cols = "polychrome"),
+       width = 8, height = 7)
+ 
+# What is each niche made of? (composition heatmap)
+comp <- prop.table(table(dcis$niches, dcis$cell_type), margin = 1)
+if (requireNamespace("pheatmap", quietly = TRUE))
+  pheatmap::pheatmap(as.matrix(comp), cluster_cols = FALSE,
+                     filename = "figures/07b_niche_composition.png",
+                     width = 8, height = 5)
+print(round(comp, 2))
+ 
+# Do DCIS and invasive regions use different niches? (the progression result)
+if ("compartment" %in% colnames(dcis@meta.data)) {
+  print(round(prop.table(table(dcis$niches, dcis$compartment), margin = 2), 2))
+  # TODO: expect an immune-rich / desmoplastic niche enriched in one compartment.
+}
+ 
+# Interpretation prompts (write these down):
+#  - Which niche is the "DCIS duct" niche (tumor + Basal/Myoepithelial ring)?
+#  - Which is the "invasive front" niche (tumor + CAF + macrophage, myo-poor)?
+#  - Where do the immune niches sit relative to DCIS vs invasive?
+ 
+saveRDS(dcis, "atera_dcis_niches.rds")
+```
+
+```{r}
+# ---- 8b. CellChat on NICHE 8 (the tumor niche) ------------------------------
+# Subsetting to one niche shows signaling among the cell types that physically
+# co-occur there. Niche 8 is tumor-dominant, so expect Tumor<->CAF and
+# Tumor<->Luminal crosstalk. Much lighter than the whole tissue.
+# Prereqs: install.packages(c("NMF","circlize")); BiocManager::install("ComplexHeatmap")
+#          devtools::install_github("jinworks/CellChat")
+library(CellChat)     # load this FIRST
+library(Seurat)       # then Seurat
+dcis <- readRDS("atera_dcis_niches.rds")  
+ 
+# niches metadata may be numeric or factor - match accordingly:
+sub <- subset(dcis, subset = niches == "8")     # TODO: if this returns 0 cells,
+                                                # try niches == 8 (no quotes)
+DefaultAssay(sub) <- "Xenium"
+Idents(sub) <- "cell_type"
+sub$cell_type <- droplevels(factor(sub$cell_type))
+ 
+# CellChat needs enough cells per group; drop tiny cell types in this niche.
+keep <- names(which(table(sub$cell_type) >= 10))
+sub  <- subset(sub, idents = keep)
+sub$cell_type <- droplevels(factor(sub$cell_type))
+cat("Niche 8 cell types kept:\n"); print(table(sub$cell_type))
+ 
+data.input <- GetAssayData(sub, assay = "Xenium", layer = "data")
+meta <- data.frame(labels = sub$cell_type, row.names = colnames(sub))
+ 
+coords <- GetTissueCoordinates(sub[["fov"]], which = "centroids")
+rownames(coords) <- coords$cell
+spatial.locs <- as.matrix(coords[colnames(sub), c("x", "y")])
+ 
+# coords already in microns -> ratio 1; spot.diameter ~ one cell (~10 um)
+scale.factors   <- list(spot.diameter = 10, spot = 1)        # TODO: verify
+spatial.factors <- data.frame(ratio = 1, tol = 5)            # TODO: verify
+ 
+cc8 <- createCellChat(object = data.input, meta = meta, group.by = "labels",
+                      datatype = "spatial", coordinates = spatial.locs,
+                      scale.factors = scale.factors,
+                      spatial.factors = spatial.factors)
+cc8@DB <- subsetDB(CellChatDB.human, search = "Secreted Signaling")  # + ECM if wanted
+cc8 <- subsetData(cc8)
+future::plan("multisession", workers = 4)                    # parallelize
+cc8 <- identifyOverExpressedGenes(cc8)
+cc8 <- identifyOverExpressedInteractions(cc8)
+cc8 <- computeCommunProb(cc8, type = "truncatedMean", trim = 0.1,
+                         distance.use = TRUE, interaction.range = 250,
+                         contact.range = 100)                # microns
+cc8 <- filterCommunication(cc8, min.cells = 10)
+cc8 <- computeCommunProbPathway(cc8)
+cc8 <- aggregateNet(cc8)
+ 
+cat("Significant pathways in niche 8:\n"); print(cc8@netP$pathways)
+ 
+# Figures
+png("figures/08b_niche8_network.png", width = 1000, height = 500)
+par(mfrow = c(1, 2))
+netVisual_circle(cc8@net$count,  weight.scale = TRUE, title.name = "n interactions")
+netVisual_circle(cc8@net$weight, weight.scale = TRUE, title.name = "strength")
+dev.off()
+ 
+# Tumor-centric view: which signals does Tumor send / receive?
+tumor <- grep("Tumor", levels(sub$cell_type), value = TRUE)[1]
+png("figures/08c_niche8_tumor_bubble.png", width = 800, height = 700)
+print(netVisual_bubble(cc8, sources.use = tumor, remove.isolate = FALSE))
+dev.off()
+# Drill a pathway once you see the list, e.g.:
+# netVisual_aggregate(cc8, signaling = "SPP1")   # CAF/macrophage-tumor
+# netVisual_aggregate(cc8, signaling = "MIF")
+# netVisual_aggregate(cc8, signaling = "COLLAGEN")  # CAF-tumor ECM
+ 
+saveRDS(cc8, "data/atera_dcis_cellchat_niche8.rds")
+ 
+# Lighter LR alternatives if CellChat is too heavy / fiddly:
+#  - liana (R): liana::liana_wrap(dcis)  -> consensus LR ranking, not spatial.
+#  - squidpy (Python): sq.gr.ligrec(adata, cluster_key="cell_type")  via the
+#    Scanpy pipeline, if you'd rather stay there for LR.
+cat("Done. For the writeup: 1 niche map + 1 composition heatmap + the DCIS-vs-\n",
+    "invasive niche table, then the niche-8 LR network + tumor bubble plot.\n")
+```
+
+
